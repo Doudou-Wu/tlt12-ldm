@@ -1,0 +1,75 @@
+import math
+
+import torch
+
+from tlt12ldm.conditioning import (
+    COND_INPUT_DIM,
+    NULL_CLASS,
+    ConditionEmbedding,
+    factor_features,
+    null_condition,
+    sample_condition_dropout,
+    timestep_embedding,
+)
+
+ALL = torch.ones(10)
+
+
+def test_feature_shapes_for_frames_and_clips():
+    assert factor_features(torch.zeros(8, 10), torch.ones(8, 10)).shape == (8, COND_INPUT_DIM)
+    assert factor_features(torch.zeros(2, 16, 10), torch.ones(2, 16, 10)).shape == (2, 16, COND_INPUT_DIM)
+
+
+def test_circular_factors_wrap_around():
+    a = torch.zeros(10)
+    b = torch.zeros(10)
+    a[2], b[2] = -math.pi, math.pi        # rot_z at both ends of its range
+    a[3], b[3] = 0.0, 1.0                 # floor_hue at both ends
+    assert torch.allclose(factor_features(a, ALL), factor_features(b, ALL), atol=1e-6)
+
+
+def test_bounded_factor_endpoints_map_to_minus_one_and_one():
+    low = torch.zeros(10)
+    high = torch.zeros(10)
+    low[7], high[7] = -0.5, 0.5           # trans_x is the 4th bounded factor (index 3 in features)
+    assert torch.isclose(factor_features(low, ALL)[3], torch.tensor(-1.0))
+    assert torch.isclose(factor_features(high, ALL)[3], torch.tensor(1.0))
+
+
+def test_mask_distinguishes_absent_from_zero():
+    factors = torch.zeros(10)              # trans_x = 0 -> its bounded feature is exactly 0
+    given = factor_features(factors, ALL)
+    mask = ALL.clone()
+    mask[7] = 0
+    absent = factor_features(factors, mask)
+    assert given[3] == absent[3] == 0      # same feature value ...
+    assert not torch.equal(given, absent)  # ... but the mask bits differ
+
+
+def test_null_condition_matches_fully_masked_features():
+    factors = torch.randn(4, 10)
+    features = factor_features(factors, torch.zeros(4, 10))
+    assert torch.equal(features, null_condition(4)["features"])
+
+
+def test_dropout_rates():
+    gen = torch.Generator().manual_seed(0)
+    class_id = torch.zeros(100_000, dtype=torch.long)
+    dropped_class, mask = sample_condition_dropout(class_id, gen)
+    assert abs((dropped_class == NULL_CLASS).float().mean() - 0.15) < 0.01
+    assert abs((mask.sum(1) == 0).float().mean() - 0.15) < 0.01       # all factors dropped
+    assert abs(mask.mean() - 0.85 * 0.75) < 0.01                        # factor kept
+
+
+def test_timestep_embedding_at_zero():
+    emb = timestep_embedding(torch.zeros(3), dim=192)
+    assert emb.shape == (3, 192)
+    assert torch.allclose(emb[:, :96], torch.ones(3, 96))     # cos(0) = 1
+    assert torch.allclose(emb[:, 96:], torch.zeros(3, 96))    # sin(0) = 0
+
+
+def test_condition_embedding_shapes():
+    model = ConditionEmbedding()
+    cond = null_condition(5)
+    e = model(torch.rand(5), cond["class_id"], cond["features"])
+    assert e.shape == (5, 768)

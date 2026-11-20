@@ -1,0 +1,142 @@
+"""Conditioning: factor features, condition dropout and the time/class/factor embedding."""
+
+import math
+
+import torch
+import torch.nn as nn
+
+# Factor order, ranges and topology, exactly as in the TLT12 README.
+FACTOR_NAMES = (
+    "rot_x", "rot_y", "rot_z", "floor_hue", "spot_theta",
+    "spot_phi", "spot_hue", "trans_x", "trans_y", "trans_z",
+)
+FACTOR_LOW = torch.tensor([-math.pi / 8, -math.pi / 8, -math.pi, 0.0, 0.0, 0.0, 0.0, -0.5, -0.5, -0.5])
+FACTOR_HIGH = torch.tensor([math.pi / 8, math.pi / 8, math.pi, 1.0, math.pi / 4, 2 * math.pi, 1.0, 0.5, 0.5, 0.5])
+CIRCULAR = torch.tensor([False, False, True, True, False, True, True, False, False, False])
+BOUNDED = ~CIRCULAR
+
+NUM_FACTORS = 10
+NUM_CLASSES = 12
+NULL_CLASS = 12                                                  # index of the "no class" embedding
+FEATURE_DIM = int(BOUNDED.sum()) + 2 * int(CIRCULAR.sum())      # 6 + 2 * 4 = 14
+COND_INPUT_DIM = FEATURE_DIM + NUM_FACTORS                       # 14 + 10 = 24
+
+P_DROP_CLASS = 0.15
+P_DROP_ALL_FACTORS = 0.15
+P_DROP_EACH_FACTOR = 0.25
+
+
+def factor_features(factors: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Map raw factors to the 24-d masked feature vector.
+
+    Bounded factors become 2u - 1, circular factors (sin 2πu, cos 2πu), where u is
+    the factor rescaled to [0, 1] by its range. Features of masked-out factors
+    are zeroed and the mask itself is appended.
+
+    Args:
+        factors: raw factor values of shape [..., 10].
+        mask: 1 = factor given, 0 = factor absent, shape [..., 10].
+
+    Returns:
+        float32 tensor of shape [..., 24].
+    """
+    low = FACTOR_LOW.to(factors.device)
+    high = FACTOR_HIGH.to(factors.device)
+    u = (factors.float() - low) / (high - low)                   # [..., 10] in [0, 1]
+    mask = mask.float()
+
+    bounded = (2 * u[..., BOUNDED] - 1) * mask[..., BOUNDED]     # [..., 6]
+    angle = 2 * math.pi * u[..., CIRCULAR]                       # [..., 4]
+    circ_mask = mask[..., CIRCULAR]
+    sin = torch.sin(angle) * circ_mask
+    cos = torch.cos(angle) * circ_mask
+
+    return torch.cat([bounded, sin, cos, mask], dim=-1)          # [..., 6 + 4 + 4 + 10]
+
+
+def sample_condition_dropout(
+    class_id: torch.Tensor, generator: torch.Generator | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Randomly drop conditions for classifier-free guidance and any-subset conditioning.
+
+    Per sample: the class becomes NULL_CLASS with p = 0.15; all factors are dropped
+    with p = 0.15; otherwise each factor is dropped independently with p = 0.25.
+
+    Args:
+        class_id: class indices of shape [B].
+
+    Returns:
+        (class_id, mask): class indices [B] with some set to NULL_CLASS, and a
+        float factor mask [B, 10] (1 = keep).
+    """
+    b = class_id.shape[0]
+    device = class_id.device
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.rand(*shape, generator=generator).to(device)
+
+    drop_class = rand(b) < P_DROP_CLASS
+    class_id = torch.where(drop_class, torch.full_like(class_id, NULL_CLASS), class_id)
+
+    drop_all = rand(b, 1) < P_DROP_ALL_FACTORS                   # [B, 1], broadcasts over factors
+    drop_each = rand(b, NUM_FACTORS) < P_DROP_EACH_FACTOR        # [B, 10]
+    mask = (~(drop_all | drop_each)).float()
+    return class_id, mask
+
+
+def null_condition(batch_size: int, device: torch.device | str = "cpu") -> dict[str, torch.Tensor]:
+    """Unconditional input: null class and all factor masks 0 (so features are all zeros)."""
+    return {
+        "class_id": torch.full((batch_size,), NULL_CLASS, dtype=torch.long, device=device),
+        "features": torch.zeros(batch_size, COND_INPUT_DIM, device=device),
+    }
+
+
+def timestep_embedding(t: torch.Tensor, dim: int = 192, max_period: float = 10_000.0) -> torch.Tensor:
+    """Sinusoidal embedding of 1000 * t with geometrically spaced frequencies.
+
+    Args:
+        t: noise levels in [0, 1], shape [B].
+
+    Returns:
+        Tensor of shape [B, dim]: cos features followed by sin features.
+    """
+    half = dim // 2
+    freqs = torch.exp(-math.log(max_period) * torch.arange(half, device=t.device) / half)  # [half]
+    args = (1000 * t.float())[:, None] * freqs[None, :]                                       # [B, half]
+    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+
+
+class ConditionEmbedding(nn.Module):
+    """Sum of time, class and factor embeddings, fed to every residual block.
+
+    Args:
+        emb_dim: output dimension (768 = 4 * 192 in the guide).
+        time_dim: dimension of the sinusoidal time embedding.
+    """
+
+    def __init__(self, emb_dim: int = 768, time_dim: int = 192):
+        super().__init__()
+        self.time_dim = time_dim
+        self.time_mlp = nn.Sequential(
+            nn.Linear(time_dim, emb_dim), nn.SiLU(), nn.Linear(emb_dim, emb_dim)
+        )
+        self.class_embedding = nn.Embedding(NUM_CLASSES + 1, emb_dim)   # 12 classes + null
+        self.factor_mlp = nn.Sequential(
+            nn.Linear(COND_INPUT_DIM, emb_dim), nn.SiLU(), nn.Linear(emb_dim, emb_dim)
+        )
+
+    def forward(self, t: torch.Tensor, class_id: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            t: noise levels [N].
+            class_id: class indices [N] (NULL_CLASS for unconditional).
+            features: 24-d factor features [N, 24].
+
+        Returns:
+            Embedding e of shape [N, emb_dim].
+        """
+        e_time = self.time_mlp(timestep_embedding(t, self.time_dim))
+        e_class = self.class_embedding(class_id.long())
+        e_factor = self.factor_mlp(features)
+        return e_time + e_class + e_factor
