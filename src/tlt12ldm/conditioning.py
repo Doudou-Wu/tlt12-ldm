@@ -92,19 +92,38 @@ def null_condition(batch_size: int, device: torch.device | str = "cpu") -> dict[
     }
 
 
-def timestep_embedding(t: torch.Tensor, dim: int = 192, max_period: float = 10_000.0) -> torch.Tensor:
-    """Sinusoidal embedding of 1000 * t with geometrically spaced frequencies.
+# def timestep_embedding(t: torch.Tensor, dim: int = 192, max_period: float = 10_000.0) -> torch.Tensor:
+#     """Sinusoidal embedding of 1000 * t with geometrically spaced frequencies.
+
+#     Args:
+#         t: noise levels in [0, 1], shape [B].
+
+#     Returns:
+#         Tensor of shape [B, dim]: cos features followed by sin features.
+#     """
+#     half = dim // 2
+#     freqs = torch.exp(-math.log(max_period) * torch.arange(half, device=t.device) / half)  # [half]
+#     args = (1000 * t.float())[:, None] * freqs[None, :]                                       # [B, half]
+#     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+
+def sinusoidal_embedding(positions: torch.Tensor, dim: int, max_period: float = 10_000.0) -> torch.Tensor:
+    """Sin/cos features of `positions` at geometrically spaced frequencies.
 
     Args:
-        t: noise levels in [0, 1], shape [B].
+        positions: values to embed, shape [N].
 
     Returns:
-        Tensor of shape [B, dim]: cos features followed by sin features.
+        Tensor of shape [N, dim]: cos features followed by sin features.
     """
     half = dim // 2
-    freqs = torch.exp(-math.log(max_period) * torch.arange(half, device=t.device) / half)  # [half]
-    args = (1000 * t.float())[:, None] * freqs[None, :]                                       # [B, half]
+    freqs = torch.exp(-math.log(max_period) * torch.arange(half, device=positions.device) / half)
+    args = positions.float()[:, None] * freqs[None, :]                     # [N, half]
     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+
+
+def timestep_embedding(t: torch.Tensor, dim: int = 192, max_period: float = 10_000.0) -> torch.Tensor:
+    """Sinusoidal embedding of 1000 * t (noise levels t in [0, 1], shape [N])."""
+    return sinusoidal_embedding(1000 * t.float(), dim, max_period)
 
 
 class ConditionEmbedding(nn.Module):
