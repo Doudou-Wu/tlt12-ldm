@@ -140,3 +140,25 @@ class ConditionEmbedding(nn.Module):
         e_class = self.class_embedding(class_id.long())
         e_factor = self.factor_mlp(features)
         return e_time + e_class + e_factor
+
+def build_condition(
+    class_id: torch.Tensor,
+    factors: torch.Tensor,
+    drop: bool,
+    generator: torch.Generator | None = None,
+) -> dict[str, torch.Tensor]:
+    """Condition dict for the UNet from class ids and raw factors.
+
+    Args:
+        class_id: class indices [N].
+        factors: raw factor values [N, 10].
+        drop: apply condition dropout (training) or keep everything (evaluation).
+
+    Returns:
+        {"class_id": [N], "features": [N, 24]}.
+    """
+    if drop:
+        class_id, mask = sample_condition_dropout(class_id, generator)
+    else:
+        mask = torch.ones_like(factors)
+    return {"class_id": class_id, "features": factor_features(factors, mask)}

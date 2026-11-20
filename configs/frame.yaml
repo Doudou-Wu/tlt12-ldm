@@ -1,0 +1,8 @@
+# Stage 1: frame model.
+batch_size: 512
+lr: 2.0e-4
+warmup_steps: 1000
+steps: 80000
+grad_clip: 1.0
+seed: 0
+out_dir: outputs/frame

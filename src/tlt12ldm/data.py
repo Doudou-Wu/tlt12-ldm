@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 import sys
+import torch
+from tlt12ldm.latents import normalize_codes
 
 SPLITS = ("train", "val", "test", "ood-test")
 
@@ -63,3 +65,36 @@ def build_object_index(tlt12_root: Path) -> dict[str, int]:
         for synset_id, obj_ids in info["objects"].items():
             keys.update(object_key(synset_id, obj_id) for obj_id in obj_ids)
     return {key: i for i, key in enumerate(sorted(keys))}
+
+
+class CodeBank:
+    """Pre-encoded codes and labels of one split, held on a device for random batch sampling.
+
+    No data loader is needed: a batch is a random index into tensors already on the device.
+    """
+
+    def __init__(self, codes_path: Path, stats_path: Path, device: torch.device | str):
+        data = torch.load(codes_path)
+        stats = torch.load(stats_path)
+        self.device = device
+        self.codes = data["codes"].to(device)          # [N, T, 4, 16, 16] fp16, raw VAE scale
+        self.factors = data["factors"].to(device)      # [N, T, 10]
+        self.class_id = data["class_id"].to(device)    # [N]
+        self.mean = stats["mean"].to(device)           # [4]
+        self.std = stats["std"].to(device)             # [4]
+        self.num_sequences, self.seq_len = self.codes.shape[:2]
+
+    def sample_frames(
+        self, batch_size: int, generator: torch.Generator | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Uniformly random (sequence, frame) pairs.
+
+        Returns:
+            x: normalised codes [B, 4, 16, 16] float32,
+            class_id: [B],
+            factors: raw factors [B, 10].
+        """
+        n = torch.randint(self.num_sequences, (batch_size,), generator=generator).to(self.device)
+        f = torch.randint(self.seq_len, (batch_size,), generator=generator).to(self.device)
+        x = normalize_codes(self.codes[n, f], self.mean, self.std)
+        return x, self.class_id[n], self.factors[n, f]
