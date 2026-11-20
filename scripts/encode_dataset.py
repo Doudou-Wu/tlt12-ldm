@@ -18,14 +18,13 @@ Example:
 """
 
 import argparse
-import sys
 import time
 from pathlib import Path
 
 import torch
 from tqdm import tqdm
 
-from tlt12ldm.data import SPLITS, build_object_index, load_class_index, object_key
+from tlt12ldm.data import SPLITS, build_object_index, load_class_index, object_key, make_split_loader
 from tlt12ldm.latents import compute_channel_stats, encode_images, load_vae
 
 
@@ -44,25 +43,27 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    sys.path.insert(0, str(args.tlt12_root))
-    from wds_dataset import TraversalWebDataset, make_loader
+    # sys.path.insert(0, str(args.tlt12_root))
+    # from wds_dataset import TraversalWebDataset, make_loader
 
-    class_index = load_class_index(args.tlt12_root)
-    object_index = build_object_index(args.tlt12_root)
-    print(f"{len(class_index)} classes, {len(object_index)} objects")
+    # class_index = load_class_index(args.tlt12_root)
+    # object_index = build_object_index(args.tlt12_root)
+    # print(f"{len(class_index)} classes, {len(object_index)} objects")
 
-    split_dir = args.tlt12_root / "shards" / args.split
-    shard_paths = sorted(split_dir.glob("*.tar.gz"))
-    if not shard_paths:
-        raise FileNotFoundError(f"no shards found in {split_dir}")
-    num_workers = min(args.num_workers, len(shard_paths))
-    print(f"{len(shard_paths)} shards, using {num_workers} workers")
+    # split_dir = args.tlt12_root / "shards" / args.split
+    # shard_paths = sorted(split_dir.glob("*.tar.gz"))
+    # if not shard_paths:
+    #     raise FileNotFoundError(f"no shards found in {split_dir}")
+    # num_workers = min(args.num_workers, len(shard_paths))
+    # print(f"{len(shard_paths)} shards, using {num_workers} workers")
 
-    loader = make_loader(
-        TraversalWebDataset(str(split_dir / "*.tar.gz")),
-        batch_size=args.batch_size,
-        num_workers=num_workers,
-    )
+    # loader = make_loader(
+    #     TraversalWebDataset(str(split_dir / "*.tar.gz")),
+    #     batch_size=args.batch_size,
+    #     num_workers=num_workers,
+    # )
+    loader = make_split_loader(args.tlt12_root, args.split, args.batch_size, args.num_workers)
+
     vae = load_vae(args.device)
 
     codes, factors, class_ids, object_ids = [], [], [], []

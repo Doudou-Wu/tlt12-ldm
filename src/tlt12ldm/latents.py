@@ -143,18 +143,26 @@ def encode_images(
 
 
 @torch.no_grad()
-def decode_codes(vae: AutoencoderKL, codes: torch.Tensor) -> torch.Tensor:
+def decode_codes(
+    vae: AutoencoderKL, codes: torch.Tensor, chunk_size: int = 32
+) -> torch.Tensor:
     """Decode raw (un-normalised) VAE codes to images.
+
+    Codes are processed in chunks of `chunk_size` to bound GPU memory.
 
     Args:
         vae: frozen VAE from `load_vae`.
         codes: tensor of shape [B, 4, h, w] on the VAE scale.
+        chunk_size: maximum number of codes sent through the decoder at once.
 
     Returns:
         float32 images of shape [B, 3, 8h, 8w] with values in [0, 1].
     """
-    x = vae.decode(codes.to(device=vae.device, dtype=vae.dtype)).sample
-    return from_vae_range(x.float())
+    images = []
+    for chunk in codes.split(chunk_size):
+        x = vae.decode(chunk.to(device=vae.device, dtype=vae.dtype)).sample
+        images.append(from_vae_range(x.float()))
+    return torch.cat(images)
 
 
 def main():

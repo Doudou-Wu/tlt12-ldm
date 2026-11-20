@@ -2,8 +2,37 @@
 
 import json
 from pathlib import Path
+import sys
 
 SPLITS = ("train", "val", "test", "ood-test")
+
+
+def make_split_loader(tlt12_root: Path, split: str, batch_size: int, num_workers: int):
+    """Official TLT12 WebDataset loader for one split.
+
+    Caps the number of workers at the number of shards, because WebDataset
+    assigns whole shards to workers and an idle worker raises an error.
+
+    Returns:
+        An iterable of batch dicts with "frames" [B, 32, 3, 128, 128] in [0, 1],
+        "latents" [B, 32, 10], "synset_id" and "obj_id" (lists of str).
+    """
+    if str(tlt12_root) not in sys.path:
+        sys.path.insert(0, str(tlt12_root))
+    from wds_dataset import TraversalWebDataset, make_loader
+
+    split_dir = tlt12_root / "shards" / split
+    shard_paths = sorted(split_dir.glob("*.tar.gz"))
+    if not shard_paths:
+        raise FileNotFoundError(f"no shards found in {split_dir}")
+    num_workers = min(num_workers, len(shard_paths))
+    print(f"{split}: {len(shard_paths)} shards, using {num_workers} workers")
+
+    return make_loader(
+        TraversalWebDataset(str(split_dir / "*.tar.gz")),
+        batch_size=batch_size,
+        num_workers=num_workers,
+    )
 
 
 def load_class_index(tlt12_root: Path) -> dict[str, int]:
