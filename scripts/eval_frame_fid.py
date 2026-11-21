@@ -36,6 +36,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--temporal", action="store_true", help="checkpoints come from the clip model")
     return parser.parse_args()
 
 
@@ -70,10 +71,10 @@ def reference_set(args: argparse.Namespace, inception) -> dict[str, torch.Tensor
     return ref
 
 
-def load_ema_unet(path: Path, device: str) -> UNet:
-    """Frame UNet with the EMA weights of a training checkpoint, in eval mode."""
+def load_ema_unet(path: Path, device: str, temporal: bool = False) -> UNet:
+    """UNet with the EMA weights of a training checkpoint, in eval mode."""
     state = torch.load(path, map_location=device)
-    model = UNet().to(device)
+    model = UNet(temporal=temporal).to(device)
     model.load_state_dict(state["ema"]["model"])
     return model.eval()
 
@@ -110,7 +111,7 @@ def main() -> None:
     vae = load_vae(args.device)
 
     for ckpt in args.checkpoints:
-        model = load_ema_unet(ckpt, args.device)
+        model = load_ema_unet(ckpt, args.device, args.temporal)
         preview = ckpt.with_name(f"{ckpt.stem}_fid_samples.png")
         features = generated_features(model, ref["class_id"], vae, inception, mean, std, args, preview)
         fid = fid_from_features(ref["features"], features)
