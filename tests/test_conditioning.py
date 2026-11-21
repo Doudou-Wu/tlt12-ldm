@@ -10,6 +10,7 @@ from tlt12ldm.conditioning import (
     null_condition,
     sample_condition_dropout,
     timestep_embedding,
+    class_only_condition
 )
 
 ALL = torch.ones(10)
@@ -73,3 +74,10 @@ def test_condition_embedding_shapes():
     cond = null_condition(5)
     e = model(torch.rand(5), cond["class_id"], cond["features"])
     assert e.shape == (5, 768)
+
+
+def test_class_only_condition_has_no_factor_information():
+    cond = class_only_condition(torch.tensor([3, 7]))
+    expected = factor_features(torch.randn(2, 10), torch.zeros(2, 10))
+    assert torch.equal(cond["features"], expected)
+    assert cond["class_id"].tolist() == [3, 7]

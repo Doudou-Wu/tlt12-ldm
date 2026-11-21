@@ -181,3 +181,9 @@ def build_condition(
     else:
         mask = torch.ones_like(factors)
     return {"class_id": class_id, "features": factor_features(factors, mask)}
+
+
+def class_only_condition(class_id: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Condition on the class only: all factor masks 0, so the factor features are zeros."""
+    features = torch.zeros(len(class_id), COND_INPUT_DIM, device=class_id.device)
+    return {"class_id": class_id.long(), "features": features}
