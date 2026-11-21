@@ -6,6 +6,9 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
+import contextlib
+from torch.nn.parallel import DistributedDataParallel as DDP
+
 
 @dataclass
 class DistInfo:
@@ -52,3 +55,8 @@ def barrier(world: DistInfo) -> None:
     """Wait until every process reaches this point. Must be called by every rank."""
     if world.world_size > 1:
         dist.barrier()
+
+
+def no_sync(model):
+    """Context manager that skips DDP gradient sync for this backward (no-op without DDP)."""
+    return model.no_sync() if isinstance(model, DDP) else contextlib.nullcontext()

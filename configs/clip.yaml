@@ -1,0 +1,12 @@
+# Stage 2: clip model, joint with the frame loss (guide section 7).
+init_from: outputs/frame/step_080000.pt
+clips_per_step: 32
+clip_len: 16
+p_context: 0.5
+frames_per_step: 128
+frames_per_step_late: 256
+frame_switch_step: 80000
+frame_loss_weight: 0.5
+lr: 1.0e-4
+steps: 160000
+out_dir: outputs/clip

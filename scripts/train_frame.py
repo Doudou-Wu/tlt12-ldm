@@ -22,7 +22,7 @@ from tlt12ldm.diffusion import ddim_sample, diffusion_loss
 from tlt12ldm.distributed import DistInfo, all_reduce_mean, barrier, cleanup_distributed, setup_distributed
 from tlt12ldm.ema import EMA
 from tlt12ldm.latents import decode_codes, denormalize_codes, load_vae
-from tlt12ldm.training import FrameTrainConfig, learning_rate
+from tlt12ldm.training import FrameTrainConfig, learning_rate, load_checkpoint, save_checkpoint
 from tlt12ldm.unet import UNet, count_parameters
 
 NUM_PREVIEW = 8
@@ -36,30 +36,30 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def save_checkpoint(path: Path, step: int, model, ema, optimizer, scaler, config) -> None:
-    """Write the full training state atomically (temp file, then rename)."""
-    state = {
-        "step": step,
-        "model": model.state_dict(),
-        "ema": ema.state_dict(),
-        "optimizer": optimizer.state_dict(),
-        "scaler": scaler.state_dict(),
-        "config": asdict(config),
-    }
-    tmp = path.with_suffix(".tmp")
-    torch.save(state, tmp)
-    tmp.replace(path)
+# def save_checkpoint(path: Path, step: int, model, ema, optimizer, scaler, config) -> None:
+#     """Write the full training state atomically (temp file, then rename)."""
+#     state = {
+#         "step": step,
+#         "model": model.state_dict(),
+#         "ema": ema.state_dict(),
+#         "optimizer": optimizer.state_dict(),
+#         "scaler": scaler.state_dict(),
+#         "config": asdict(config),
+#     }
+#     tmp = path.with_suffix(".tmp")
+#     torch.save(state, tmp)
+#     tmp.replace(path)
 
 
-def load_checkpoint(path: Path, model, ema, optimizer, scaler, device) -> int:
-    """Restore the training state; returns the step to continue from."""
-    state = torch.load(path, map_location=device)
-    model.load_state_dict(state["model"])
-    optimizer.load_state_dict(state["optimizer"])
-    scaler.load_state_dict(state["scaler"])
-    if ema is not None:
-        ema.load_state_dict(state["ema"])
-    return state["step"]
+# def load_checkpoint(path: Path, model, ema, optimizer, scaler, device) -> int:
+#     """Restore the training state; returns the step to continue from."""
+#     state = torch.load(path, map_location=device)
+#     model.load_state_dict(state["model"])
+#     optimizer.load_state_dict(state["optimizer"])
+#     scaler.load_state_dict(state["scaler"])
+#     if ema is not None:
+#         ema.load_state_dict(state["ema"])
+#     return state["step"]
 
 
 class Previewer:

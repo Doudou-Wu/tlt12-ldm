@@ -187,3 +187,29 @@ def class_only_condition(class_id: torch.Tensor) -> dict[str, torch.Tensor]:
     """Condition on the class only: all factor masks 0, so the factor features are zeros."""
     features = torch.zeros(len(class_id), COND_INPUT_DIM, device=class_id.device)
     return {"class_id": class_id.long(), "features": features}
+
+
+def build_clip_condition(
+    class_id: torch.Tensor,
+    factors: torch.Tensor,
+    drop: bool,
+    generator: torch.Generator | None = None,
+) -> dict[str, torch.Tensor]:
+    """Condition for clips: per-frame factor trajectories, one class and one factor mask per clip.
+
+    Args:
+        class_id: class indices [B].
+        factors: raw factor trajectories [B, T, 10].
+        drop: apply condition dropout (once per clip) or keep everything.
+
+    Returns:
+        Flat condition for B*T frames: {"class_id": [B*T], "features": [B*T, 24]}.
+    """
+    b, num_frames = factors.shape[:2]
+    if drop:
+        class_id, mask = sample_condition_dropout(class_id, generator)
+    else:
+        mask = torch.ones(b, NUM_FACTORS, device=factors.device)
+    mask = mask[:, None, :].expand(b, num_frames, NUM_FACTORS)             # shared by all frames
+    features = factor_features(factors, mask)                               # [B, T, 24]
+    return {"class_id": class_id.repeat_interleave(num_frames), "features": features.flatten(0, 1)}

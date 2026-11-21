@@ -98,3 +98,19 @@ class CodeBank:
         f = torch.randint(self.seq_len, (batch_size,), generator=generator).to(self.device)
         x = normalize_codes(self.codes[n, f], self.mean, self.std)
         return x, self.class_id[n], self.factors[n, f]
+
+    def sample_clips(
+        self, num_clips: int, clip_len: int, generator: torch.Generator | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Random sequence and random start; clip_len consecutive frames per clip.
+
+        Returns:
+            x: normalised codes [B, clip_len, 4, 16, 16] float32,
+            class_id: [B],
+            factors: raw per-frame factors [B, clip_len, 10].
+        """
+        n = torch.randint(self.num_sequences, (num_clips,), generator=generator).to(self.device)
+        start = torch.randint(self.seq_len - clip_len + 1, (num_clips,), generator=generator).to(self.device)
+        frames = start[:, None] + torch.arange(clip_len, device=self.device)[None, :]     # [B, L]
+        x = normalize_codes(self.codes[n[:, None], frames], self.mean, self.std)
+        return x, self.class_id[n], self.factors[n[:, None], frames]

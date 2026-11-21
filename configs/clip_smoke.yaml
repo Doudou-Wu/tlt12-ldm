@@ -1,0 +1,7 @@
+steps: 300
+frame_switch_step: 150
+log_every: 20
+sample_every: 100
+ckpt_every: 100
+keep_every: 200
+out_dir: outputs/clip_smoke

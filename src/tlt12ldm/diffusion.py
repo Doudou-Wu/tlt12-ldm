@@ -82,16 +82,19 @@ def _cat_cond(a: Cond, b: Cond) -> Cond:
 
 
 def guided_v(
-    model: Model, z: torch.Tensor, t: torch.Tensor, cond: Cond, null_cond: Cond, guidance: float
+    model: Model, z: torch.Tensor, t: torch.Tensor, cond: Cond, null_cond: Cond,
+    guidance: float, **model_kwargs,
 ) -> torch.Tensor:
     """Classifier-free guidance on v: v_null + w * (v_cond - v_null).
 
-    The conditional and unconditional passes run as one doubled batch.
-    With guidance == 1 this is just the conditional prediction.
+    The conditional and unconditional passes run as one doubled batch. Extra model
+    arguments are passed through; tensors among them (e.g. context_mask) are doubled
+    too, so context is never dropped by guidance.
     """
     if guidance == 1.0:
-        return model(z, t, cond)
-    v = model(torch.cat([z, z]), torch.cat([t, t]), _cat_cond(cond, null_cond))
+        return model(z, t, cond, **model_kwargs)
+    doubled = {k: torch.cat([v, v]) if isinstance(v, torch.Tensor) else v for k, v in model_kwargs.items()}
+    v = model(torch.cat([z, z]), torch.cat([t, t]), _cat_cond(cond, null_cond), **doubled)
     v_cond, v_null = v.chunk(2)
     return v_null + guidance * (v_cond - v_null)
 
@@ -106,14 +109,18 @@ def ddim_sample(
     guidance: float = 2.0,
     generator: torch.Generator | None = None,
     device: torch.device | str = "cpu",
+    num_frames: int = 1,
+    context_codes: torch.Tensor | None = None,
+    context_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Deterministic DDIM from pure noise at t = 1 down to t = 0.
 
     Each step t -> s predicts v, converts it to (x_hat, eps_hat) and re-mixes
     them at the lower noise level: z_s = alpha_s * x_hat + sigma_s * eps_hat.
 
-    Args:
-        shape: output shape [B, 4, H, W]; B must match the batch size of cond.
+    For clips, shape is [B*T, 4, H, W] with clip frames contiguous and num_frames = T.
+    Context frames (context_mask [B*T] True) enter every step with z = context_codes
+    and t = 0, and are replaced by context_codes in the output.
 
     Returns:
         Generated normalised codes of the given shape.
@@ -121,11 +128,56 @@ def ddim_sample(
     batch = shape[0]
     z = torch.randn(shape, generator=generator).to(device)
     times = torch.linspace(1.0, 0.0, num_steps + 1, device=device)
+
+    model_kwargs = {}
+    if num_frames > 1:
+        model_kwargs["num_frames"] = num_frames
+    ctx = None
+    if context_mask is not None:
+        model_kwargs["context_mask"] = context_mask
+        ctx = context_mask[:, None, None, None]
+
     for i in range(num_steps):
         t = times[i].expand(batch)
-        s = times[i + 1].expand(batch)
-        v = guided_v(model, z, t, cond, null_cond, guidance)
+        if ctx is not None:
+            z = torch.where(ctx, context_codes, z)
+            t = torch.where(context_mask, torch.zeros_like(t), t)
+        v = guided_v(model, z, t, cond, null_cond, guidance, **model_kwargs)
         x_hat, eps_hat = predict_x_eps(z, v, t)
-        alpha_s, sigma_s = alpha_sigma(s)
+        alpha_s, sigma_s = alpha_sigma(times[i + 1].expand(batch))
         z = _per_sample(alpha_s, z) * x_hat + _per_sample(sigma_s, z) * eps_hat
+
+    if ctx is not None:
+        z = torch.where(ctx, context_codes, z)
     return z
+
+
+def clip_diffusion_loss(model: Model, x: torch.Tensor, cond: Cond, p_context: float = 0.5) -> torch.Tensor:
+    """Clip loss (guide section 7, stage 2).
+
+    All frames of a clip share one t. A fraction p_context of the clips gets a clean
+    context prefix of k ~ U{1, ..., T-1} frames: those frames enter with z = x and
+    t = 0, are flagged by context_mask, and are excluded from the loss.
+
+    Args:
+        model: callable (z, t, cond, num_frames=T, context_mask=...) -> v_hat.
+        x: normalised codes of B clips [B, T, 4, H, W].
+        cond: flat condition dict for the B*T frames.
+
+    Returns:
+        Scalar MSE on v over the non-context frames.
+    """
+    b, num_frames = x.shape[:2]
+    device = x.device
+    t = torch.rand(b, device=device).repeat_interleave(num_frames)                        # [B*T]
+    k = torch.randint(1, num_frames, (b,), device=device)                                 # 1 .. T-1
+    k = torch.where(torch.rand(b, device=device) < p_context, k, torch.zeros_like(k))
+    context = (torch.arange(num_frames, device=device)[None, :] < k[:, None]).flatten()  # [B*T]
+
+    x = x.flatten(0, 1)
+    noise = torch.randn_like(x)
+    z = torch.where(context[:, None, None, None], x, add_noise(x, noise, t))
+    t = torch.where(context, torch.zeros_like(t), t)
+    v_pred = model(z, t, cond, num_frames=num_frames, context_mask=context)
+    per_frame = (v_pred.float() - v_target(x, noise, t).float()).square().mean(dim=(1, 2, 3))
+    return per_frame[~context].mean()

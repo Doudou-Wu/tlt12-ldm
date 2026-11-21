@@ -1,14 +1,28 @@
-"""Training configuration and schedules."""
+"""Training configurations, schedules and checkpoints."""
 
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
+import torch
 import yaml
 
 
+class YamlConfig:
+    """Mixin for dataclass configs: load from YAML and reject unknown keys."""
+
+    @classmethod
+    def from_yaml(cls, path: Path):
+        with open(path) as f:
+            values = yaml.safe_load(f) or {}
+        unknown = set(values) - {field.name for field in fields(cls)}
+        if unknown:
+            raise ValueError(f"unknown config keys in {path}: {sorted(unknown)}")
+        return cls(**values)
+
+
 @dataclass
-class FrameTrainConfig:
-    """Hyperparameters of stage 1 (frame model). Defaults follow the guide."""
+class FrameTrainConfig(YamlConfig):
+    """Stage 1 (frame model). Defaults follow the guide."""
 
     codes: str = "data/codes/train.pt"
     stats: str = "data/codes/code_stats.pt"
@@ -24,17 +38,60 @@ class FrameTrainConfig:
     sample_every: int = 5000
     ckpt_every: int = 5000
 
-    @classmethod
-    def from_yaml(cls, path: Path) -> "FrameTrainConfig":
-        """Load a config, rejecting keys that are not fields (catches typos)."""
-        with open(path) as f:
-            values = yaml.safe_load(f) or {}
-        unknown = set(values) - {field.name for field in fields(cls)}
-        if unknown:
-            raise ValueError(f"unknown config keys in {path}: {sorted(unknown)}")
-        return cls(**values)
+
+@dataclass
+class ClipTrainConfig(YamlConfig):
+    """Stage 2 (clip model, joint with the frame loss). Defaults follow the guide."""
+
+    init_from: str = "outputs/frame/step_080000.pt"
+    codes: str = "data/codes/train.pt"
+    stats: str = "data/codes/code_stats.pt"
+    val_codes: str = "data/codes/val.pt"
+    out_dir: str = "outputs/clip"
+    clips_per_step: int = 32
+    clip_len: int = 16
+    p_context: float = 0.5
+    frames_per_step: int = 128
+    frames_per_step_late: int = 256
+    frame_switch_step: int = 80_000
+    frame_loss_weight: float = 0.5
+    lr: float = 1.0e-4
+    warmup_steps: int = 1000
+    steps: int = 160_000
+    grad_clip: float = 1.0
+    seed: int = 0
+    log_every: int = 100
+    sample_every: int = 5000
+    ckpt_every: int = 5000
+    keep_every: int = 40_000
 
 
 def learning_rate(step: int, base_lr: float, warmup_steps: int) -> float:
     """Linear warm-up over `warmup_steps`, then constant."""
     return base_lr * min(1.0, (step + 1) / warmup_steps)
+
+
+def save_checkpoint(path: Path, step: int, model, ema, optimizer, scaler, config) -> None:
+    """Write the full training state atomically (temp file, then rename)."""
+    state = {
+        "step": step,
+        "model": model.state_dict(),
+        "ema": ema.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict(),
+        "config": asdict(config),
+    }
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    tmp.replace(path)
+
+
+def load_checkpoint(path: Path, model, ema, optimizer, scaler, device) -> int:
+    """Restore the training state; returns the step to continue from."""
+    state = torch.load(path, map_location=device)
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+    scaler.load_state_dict(state["scaler"])
+    if ema is not None:
+        ema.load_state_dict(state["ema"])
+    return state["step"]
