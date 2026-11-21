@@ -1,0 +1,6 @@
+# Short run to check the whole pipeline end to end.
+steps: 400
+log_every: 20
+sample_every: 100
+ckpt_every: 100
+out_dir: outputs/frame_smoke
