@@ -83,6 +83,12 @@ class CodeBank:
         self.mean = stats["mean"].to(device)           # [4]
         self.std = stats["std"].to(device)             # [4]
         self.num_sequences, self.seq_len = self.codes.shape[:2]
+        self.object_id = data["object_id"].to(device)    # [N]
+
+    def _random_frames(self, batch_size: int, generator: torch.Generator | None):
+        n = torch.randint(self.num_sequences, (batch_size,), generator=generator).to(self.device)
+        f = torch.randint(self.seq_len, (batch_size,), generator=generator).to(self.device)
+        return n, f
 
     def sample_frames(
         self, batch_size: int, generator: torch.Generator | None = None
@@ -94,10 +100,17 @@ class CodeBank:
             class_id: [B],
             factors: raw factors [B, 10].
         """
-        n = torch.randint(self.num_sequences, (batch_size,), generator=generator).to(self.device)
-        f = torch.randint(self.seq_len, (batch_size,), generator=generator).to(self.device)
+        n, f = self._random_frames(batch_size, generator)
         x = normalize_codes(self.codes[n, f], self.mean, self.std)
         return x, self.class_id[n], self.factors[n, f]
+
+    def sample_labelled_frames(
+        self, batch_size: int, generator: torch.Generator | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Like sample_frames, plus object ids: (x, class_id, object_id, factors)."""
+        n, f = self._random_frames(batch_size, generator)
+        x = normalize_codes(self.codes[n, f], self.mean, self.std)
+        return x, self.class_id[n], self.object_id[n], self.factors[n, f]
 
     def sample_clips(
         self, num_clips: int, clip_len: int, generator: torch.Generator | None = None

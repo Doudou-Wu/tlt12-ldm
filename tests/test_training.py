@@ -40,6 +40,7 @@ def test_code_bank_keeps_codes_factors_and_classes_aligned(tmp_path):
             "codes": tag[:, :, None, None, None].expand(n_seq, seq_len, 4, 16, 16).half(),
             "factors": tag[:, :, None].expand(n_seq, seq_len, 10).clone(),
             "class_id": torch.arange(n_seq) % 12,
+            "object_id": torch.arange(n_seq),
         },
         tmp_path / "codes.pt",
     )

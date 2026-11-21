@@ -15,6 +15,7 @@ def make_bank(tmp_path, n_seq: int = 10, seq_len: int = 32) -> CodeBank:
         "codes": tag[:, :, None, None, None].expand(n_seq, seq_len, 4, 16, 16).half(),
         "factors": tag[:, :, None].expand(n_seq, seq_len, 10).clone(),
         "class_id": torch.arange(n_seq) % 12,
+        "object_id": torch.arange(n_seq),
     }, tmp_path / "codes.pt")
     torch.save({"mean": torch.zeros(4), "std": torch.ones(4)}, tmp_path / "stats.pt")
     return CodeBank(tmp_path / "codes.pt", tmp_path / "stats.pt", device="cpu")
