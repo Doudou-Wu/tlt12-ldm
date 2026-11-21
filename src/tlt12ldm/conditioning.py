@@ -51,7 +51,20 @@ def factor_features(factors: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     sin = torch.sin(angle) * circ_mask
     cos = torch.cos(angle) * circ_mask
 
-    return torch.cat([bounded, sin, cos, mask], dim=-1)          # [..., 6 + 4 + 4 + 10]
+    return torch.cat([bounded, sin, cos, mask], dim=-1)
+
+def factor_feature_columns() -> list[list[int]]:
+    """For each of the 10 factors, its columns in the 14 features: [bounded..., sin..., cos...]."""
+    num_bounded, num_circular = int(BOUNDED.sum()), int(CIRCULAR.sum())
+    columns, b, c = [], 0, 0
+    for k in range(NUM_FACTORS):
+        if CIRCULAR[k]:
+            columns.append([num_bounded + c, num_bounded + num_circular + c])   # sin, cos
+            c += 1
+        else:
+            columns.append([b])
+            b += 1
+    return columns
 
 
 def sample_condition_dropout(
@@ -189,6 +202,16 @@ def class_only_condition(class_id: torch.Tensor) -> dict[str, torch.Tensor]:
     return {"class_id": class_id.long(), "features": features}
 
 
+def clip_condition_with_mask(
+    class_id: torch.Tensor, factors: torch.Tensor, mask: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    """Flat clip condition from class ids [B], factor trajectories [B, T, 10] and a per-clip mask [B, 10]."""
+    b, num_frames = factors.shape[:2]
+    mask = mask[:, None, :].expand(b, num_frames, NUM_FACTORS)            # shared by all frames
+    features = factor_features(factors, mask)                              # [B, T, 24]
+    return {"class_id": class_id.repeat_interleave(num_frames), "features": features.flatten(0, 1)}
+
+
 def build_clip_condition(
     class_id: torch.Tensor,
     factors: torch.Tensor,
@@ -205,11 +228,8 @@ def build_clip_condition(
     Returns:
         Flat condition for B*T frames: {"class_id": [B*T], "features": [B*T, 24]}.
     """
-    b, num_frames = factors.shape[:2]
     if drop:
         class_id, mask = sample_condition_dropout(class_id, generator)
     else:
-        mask = torch.ones(b, NUM_FACTORS, device=factors.device)
-    mask = mask[:, None, :].expand(b, num_frames, NUM_FACTORS)             # shared by all frames
-    features = factor_features(factors, mask)                               # [B, T, 24]
-    return {"class_id": class_id.repeat_interleave(num_frames), "features": features.flatten(0, 1)}
+        mask = torch.ones(factors.shape[0], NUM_FACTORS, device=factors.device)
+    return clip_condition_with_mask(class_id, factors, mask)
