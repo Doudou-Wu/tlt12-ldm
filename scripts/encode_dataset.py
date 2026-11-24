@@ -9,9 +9,8 @@ codes [B·32, 4, 16, 16] ──reshape──▶ [B, 32, 4, 16, 16] ──▶ fp1
    │  循环所有 batch，拼起来
    ▼
 train.pt = { codes, factors, class_id, object_id }   +   code_stats.pt（只对 train 算）
-"""
-
-"""Encode one TLT12 split into fp16 VAE codes plus per-frame factors and labels.
+    
+    Encode one TLT12 split into fp16 VAE codes plus per-frame factors and labels.
 
 Example:
     python scripts/encode_dataset.py --tlt12-root data/TLT12 --split val --max-batches 5
@@ -27,6 +26,8 @@ from tqdm import tqdm
 from tlt12ldm.data import SPLITS, build_object_index, load_class_index, object_key, make_split_loader
 from tlt12ldm.latents import compute_channel_stats, encode_images, load_vae
 
+from tlt12ldm.rpl import OUTPUT_NAMES, load_rpl, rpl_representations
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Encode a TLT12 split with the frozen VAE.")
@@ -37,36 +38,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max-batches", type=int, default=None, help="stop early for a test run")
+    parser.add_argument("--rpl-checkpoint", type=Path, default=None,
+                        help="also store frozen RPL representations (z, c, pred) in <split>_rpl.pt")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
 
-    # sys.path.insert(0, str(args.tlt12_root))
-    # from wds_dataset import TraversalWebDataset, make_loader
+    class_index = load_class_index(args.tlt12_root)
+    object_index = build_object_index(args.tlt12_root)
+    print(f"{len(class_index)} classes, {len(object_index)} objects")
 
-    # class_index = load_class_index(args.tlt12_root)
-    # object_index = build_object_index(args.tlt12_root)
-    # print(f"{len(class_index)} classes, {len(object_index)} objects")
-
-    # split_dir = args.tlt12_root / "shards" / args.split
-    # shard_paths = sorted(split_dir.glob("*.tar.gz"))
-    # if not shard_paths:
-    #     raise FileNotFoundError(f"no shards found in {split_dir}")
-    # num_workers = min(args.num_workers, len(shard_paths))
-    # print(f"{len(shard_paths)} shards, using {num_workers} workers")
-
-    # loader = make_loader(
-    #     TraversalWebDataset(str(split_dir / "*.tar.gz")),
-    #     batch_size=args.batch_size,
-    #     num_workers=num_workers,
-    # )
     loader = make_split_loader(args.tlt12_root, args.split, args.batch_size, args.num_workers)
-
     vae = load_vae(args.device)
+    rpl = load_rpl(args.rpl_checkpoint, args.device) if args.rpl_checkpoint is not None else None
 
-    codes, factors, class_ids, object_ids = [], [], [], []
+    codes, factors, class_ids, object_ids, seq_keys = [], [], [], [], []
+    rpl_outputs = {name: [] for name in OUTPUT_NAMES}
+
     start = time.time()
     for i, batch in enumerate(tqdm(loader, desc=f"encoding {args.split}")):
         if args.max_batches is not None and i >= args.max_batches:
@@ -76,6 +66,10 @@ def main() -> None:
         b, t = frames.shape[:2]
         z = encode_images(vae, frames.flatten(0, 1))    # [B*T, 4, 16, 16]
         codes.append(z.view(b, t, *z.shape[1:]).half().cpu())
+        if rpl is not None:
+            reps = rpl_representations(rpl, frames)                  # each [B, T, 256]
+            for name in OUTPUT_NAMES:
+                rpl_outputs[name].append(reps[name].half().cpu())
 
         factors.append(batch["latents"].float())        # [B, T, 10]
         class_ids.append(torch.tensor([class_index[s] for s in batch["synset_id"]]))
@@ -84,6 +78,7 @@ def main() -> None:
                 [object_index[object_key(s, o)] for s, o in zip(batch["synset_id"], batch["obj_id"])]
             )
         )
+        seq_keys.extend(batch["seq_key"])
 
     result = {
         "codes": torch.cat(codes),            # [N_seq, 32, 4, 16, 16] fp16
@@ -91,6 +86,7 @@ def main() -> None:
         "class_id": torch.cat(class_ids),     # [N_seq] int64
         "object_id": torch.cat(object_ids),   # [N_seq] int64
         "object_keys": sorted(object_index, key=object_index.get),  # id -> key
+        "seq_key": seq_keys,                  # [N_seq] list[str], key within the split's shards
     }
     minutes = (time.time() - start) / 60
     print(f"encoded {len(result['codes'])} sequences in {minutes:.1f} min")
@@ -99,6 +95,13 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     suffix = "_debug" if args.max_batches is not None else ""
     torch.save(result, args.out / f"{args.split}{suffix}.pt")
+
+    if rpl is not None:
+        rpl_result = {name: torch.cat(rpl_outputs[name]) for name in OUTPUT_NAMES}   # [N_seq, 32, 256] fp16
+        print({name: tuple(v.shape) for name, v in rpl_result.items()})
+        rpl_result["seq_key"] = seq_keys
+        rpl_result["checkpoint"] = str(args.rpl_checkpoint)
+        torch.save(rpl_result, args.out / f"{args.split}{suffix}_rpl.pt")
 
     if args.split == "train" and args.max_batches is None:
         mean, std = compute_channel_stats(result["codes"])
