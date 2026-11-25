@@ -22,5 +22,5 @@ nvidia-smi --query-gpu=name,memory.total --format=csv
 python scripts/encode_dataset.py \
     --tlt12-root data/TLT12 \
     --split "$SPLIT" \
-    --num-workers 10
+    --num-workers 10 \
     "$@"
