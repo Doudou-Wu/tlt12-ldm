@@ -73,3 +73,31 @@ def test_config_overrides_defaults(tmp_path):
     path.write_text("lr: 1.0e-4\nsteps: 10\n")
     config = FrameTrainConfig.from_yaml(path)
     assert config.lr == 1e-4 and config.steps == 10 and config.batch_size == 512
+
+
+def test_codebank_pairs_codes_with_the_same_frames_representation(tmp_path):
+    n, t, d = 5, 4, 3
+    frame_id = torch.arange(n)[:, None] * 100 + torch.arange(t)[None, :]          # [N, T], unique per frame
+    codes = frame_id[:, :, None, None, None].expand(n, t, 4, 16, 16).half()
+    torch.save({"codes": codes, "factors": torch.zeros(n, t, 10), "class_id": torch.zeros(n, dtype=torch.long),
+                "object_id": torch.zeros(n, dtype=torch.long), "seq_key": [str(i) for i in range(n)]},
+               tmp_path / "train.pt")
+    torch.save({"mean": torch.zeros(4), "std": torch.ones(4)}, tmp_path / "stats.pt")
+    torch.save({"c": frame_id[:, :, None].expand(n, t, d).float(), "seq_key": [str(i) for i in range(n)]},
+               tmp_path / "train_rpl.pt")
+
+    bank = CodeBank(tmp_path / "train.pt", tmp_path / "stats.pt", "cpu", rpl_path=tmp_path / "train_rpl.pt")
+    x, r = bank.sample_frames_with_representation(64, torch.Generator().manual_seed(0))
+    assert r.shape == (64, d)
+    assert torch.equal(x[:, 0, 0, 0], r[:, 0])            # same frame for code and representation
+
+
+def test_codebank_rejects_misaligned_representation(tmp_path):
+    n, t = 3, 2
+    torch.save({"codes": torch.zeros(n, t, 4, 16, 16).half(), "factors": torch.zeros(n, t, 10),
+                "class_id": torch.zeros(n, dtype=torch.long), "object_id": torch.zeros(n, dtype=torch.long),
+                "seq_key": ["a", "b", "c"]}, tmp_path / "train.pt")
+    torch.save({"mean": torch.zeros(4), "std": torch.ones(4)}, tmp_path / "stats.pt")
+    torch.save({"c": torch.zeros(n, t, 8), "seq_key": ["a", "c", "b"]}, tmp_path / "train_rpl.pt")
+    with pytest.raises(ValueError, match="not aligned"):
+        CodeBank(tmp_path / "train.pt", tmp_path / "stats.pt", "cpu", rpl_path=tmp_path / "train_rpl.pt")

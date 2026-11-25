@@ -74,17 +74,32 @@ class CodeBank:
     No data loader is needed: a batch is a random index into tensors already on the device.
     """
 
-    def __init__(self, codes_path: Path, stats_path: Path, device: torch.device | str):
+    def __init__(
+        self,
+        codes_path: Path,
+        stats_path: Path,
+        device: torch.device | str,
+        rpl_path: Path | None = None,
+        representation: str = "c",
+    ):
         data = torch.load(codes_path)
         stats = torch.load(stats_path)
         self.device = device
         self.codes = data["codes"].to(device)          # [N, T, 4, 16, 16] fp16, raw VAE scale
         self.factors = data["factors"].to(device)      # [N, T, 10]
         self.class_id = data["class_id"].to(device)    # [N]
+        self.object_id = data["object_id"].to(device)  # [N]
         self.mean = stats["mean"].to(device)           # [4]
         self.std = stats["std"].to(device)             # [4]
         self.num_sequences, self.seq_len = self.codes.shape[:2]
-        self.object_id = data["object_id"].to(device)    # [N]
+
+        # Optional frozen RPL representation of every frame, aligned by sequence key.
+        self.representation = None
+        if rpl_path is not None:
+            rpl = torch.load(rpl_path, mmap=True)      # only the chosen representation is read
+            if rpl["seq_key"] != data["seq_key"]:
+                raise ValueError(f"{rpl_path} is not aligned with {codes_path}")
+            self.representation = rpl[representation].float().to(device)    # [N, T, D]
 
     def _random_frames(self, batch_size: int, generator: torch.Generator | None):
         n = torch.randint(self.num_sequences, (batch_size,), generator=generator).to(self.device)
@@ -128,3 +143,24 @@ class CodeBank:
         frames = start[:, None] + torch.arange(clip_len, device=self.device)[None, :]     # [B, L]
         x = normalize_codes(self.codes[n[:, None], frames], self.mean, self.std)
         return x, self.class_id[n], self.factors[n[:, None], frames]
+
+
+    def sample_frames_with_representation(
+        self, batch_size: int, generator: torch.Generator | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Uniformly random (sequence, frame) pairs with the representation of the same frame.
+
+        Returns:
+            x: normalised codes [B, 4, 16, 16] float32,
+            representation: [B, D] float32.
+        """
+        if self.representation is None:
+            raise RuntimeError("CodeBank was created without rpl_path")
+        n, f = self._random_frames(batch_size, generator)
+        x = normalize_codes(self.codes[n, f], self.mean, self.std)
+        return x, self.representation[n, f]
+
+    def representation_statistics(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-dimension mean and std of the representation over all frames: ([D], [D])."""
+        std, mean = torch.std_mean(self.representation.flatten(0, 1), dim=0)
+        return mean, std

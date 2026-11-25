@@ -10,8 +10,13 @@ from tlt12ldm.conditioning import (
     null_condition,
     sample_condition_dropout,
     timestep_embedding,
-    class_only_condition
+    class_only_condition,
+    RepresentationEmbedding,
+    representation_condition,
+    null_representation_condition,
+    REPR_DROP_PROB,
 )
+from torch import nn
 
 ALL = torch.ones(10)
 
@@ -81,3 +86,29 @@ def test_class_only_condition_has_no_factor_information():
     expected = factor_features(torch.randn(2, 10), torch.zeros(2, 10))
     assert torch.equal(cond["features"], expected)
     assert cond["class_id"].tolist() == [3, 7]
+
+
+def test_representation_embedding_null_ignores_representation():
+    emb = RepresentationEmbedding(rep_dim=8, emb_dim=16, time_dim=8)
+    nn.init.normal_(emb.rep_mlp[-1].weight)                # undo zero init so the condition matters
+    nn.init.normal_(emb.null_embedding)
+    t = torch.rand(4)
+    r1, r2 = torch.randn(4, 8), torch.randn(4, 8)
+    drop = torch.zeros(4, dtype=torch.bool)
+    keep = torch.ones(4, dtype=torch.bool)
+    assert torch.allclose(emb(t, r1, drop), emb(t, r2, drop))           # null: representation unused
+    assert not torch.allclose(emb(t, r1, keep), emb(t, r2, keep))
+
+
+def test_representation_statistics_are_saved_with_the_model():
+    emb = RepresentationEmbedding(rep_dim=8, emb_dim=16, time_dim=8)
+    emb.set_statistics(torch.full((8,), 2.0), torch.full((8,), 3.0))
+    loaded = RepresentationEmbedding(rep_dim=8, emb_dim=16, time_dim=8)
+    loaded.load_state_dict(emb.state_dict())
+    assert torch.equal(loaded.rep_mean, emb.rep_mean) and torch.equal(loaded.rep_std, emb.rep_std)
+
+
+def test_representation_condition_dropout_rate():
+    cond = representation_condition(torch.randn(20_000, 8), drop=True, generator=torch.Generator().manual_seed(0))
+    assert abs((~cond["keep"]).float().mean().item() - REPR_DROP_PROB) < 0.01
+    assert representation_condition(torch.randn(5, 8), drop=False)["keep"].all()

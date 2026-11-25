@@ -37,6 +37,10 @@ class FrameTrainConfig(YamlConfig):
     log_every: int = 100
     sample_every: int = 5000
     ckpt_every: int = 5000
+    # Representation conditioning (R4). rpl_codes = None: class + factor conditioning.
+    rpl_codes: str | None = None         # e.g. data/codes_rpl/train_rpl.pt, aligned with `codes`
+    val_rpl: str | None = None           # e.g. data/codes_rpl/val_rpl.pt, for previews
+    representation: str = "c"            # "z", "c" or "pred"
 
 
 @dataclass

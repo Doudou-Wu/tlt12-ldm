@@ -178,10 +178,15 @@ class UNet(nn.Module):
         dropout: float = 0.1,
         temporal: bool = False,
         space_time_levels: tuple[int, ...] = (1, 2),
+        cond_embedding: nn.Module | None = None,
     ):
         super().__init__()
         self.temporal = temporal
-        self.cond_embedding = ConditionEmbedding(emb_dim, time_dim=emb_dim // 4)
+        # Default: class + factor conditioning. Any module taking (t, **cond) -> [N, emb_dim] works.
+        self.cond_embedding = (
+            cond_embedding if cond_embedding is not None
+            else ConditionEmbedding(emb_dim, time_dim=emb_dim // 4)
+        )
         self.input_conv = nn.Conv2d(in_channels, base_channels, 3, padding=1)
         # Clean context frames: [code, indicator] -> base channels, added after the input conv.
         self.context_conv = (
@@ -255,7 +260,7 @@ class UNet(nn.Module):
         """
         if z.shape[0] % num_frames != 0:
             raise ValueError(f"batch {z.shape[0]} is not a multiple of num_frames {num_frames}")
-        emb = self.cond_embedding(t, cond["class_id"], cond["features"])
+        emb = self.cond_embedding(t, **cond)
 
         h = self.input_conv(z)
         if context_mask is not None:

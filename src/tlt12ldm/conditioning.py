@@ -25,6 +25,9 @@ P_DROP_CLASS = 0.15
 P_DROP_ALL_FACTORS = 0.15
 P_DROP_EACH_FACTOR = 0.25
 
+REPR_DIM = 256            # RPL z / c / pred dimension
+REPR_DROP_PROB = 0.15     # probability of replacing the representation with the null embedding
+
 
 def factor_features(factors: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """Map raw factors to the 24-d masked feature vector.
@@ -233,3 +236,83 @@ def build_clip_condition(
     else:
         mask = torch.ones(factors.shape[0], NUM_FACTORS, device=factors.device)
     return clip_condition_with_mask(class_id, factors, mask)
+
+
+class RepresentationEmbedding(nn.Module):
+    """Sum of time and representation embeddings, fed to every residual block.
+
+    The representation is standardised inside the module with per-dimension statistics held as
+    buffers, so they are saved and loaded with the model. Dropped conditions use a learned null
+    embedding instead of the representation embedding.
+
+    Args:
+        rep_dim: representation dimension.
+        emb_dim: output dimension.
+        time_dim: dimension of the sinusoidal time embedding.
+    """
+
+    def __init__(self, rep_dim: int = REPR_DIM, emb_dim: int = 768, time_dim: int = 192):
+        super().__init__()
+        self.time_dim = time_dim
+        self.time_mlp = nn.Sequential(
+            nn.Linear(time_dim, emb_dim), nn.SiLU(), nn.Linear(emb_dim, emb_dim)
+        )
+        self.rep_mlp = nn.Sequential(
+            nn.Linear(rep_dim, emb_dim), nn.SiLU(), nn.Linear(emb_dim, emb_dim)
+        )
+        nn.init.zeros_(self.rep_mlp[-1].weight)      # the condition starts with no effect
+        nn.init.zeros_(self.rep_mlp[-1].bias)
+        self.null_embedding = nn.Parameter(torch.zeros(emb_dim))
+        self.register_buffer("rep_mean", torch.zeros(rep_dim))
+        self.register_buffer("rep_std", torch.ones(rep_dim))
+
+    @torch.no_grad()
+    def set_statistics(self, mean: torch.Tensor, std: torch.Tensor) -> None:
+        """Store per-dimension train statistics of the representation."""
+        self.rep_mean.copy_(mean)
+        self.rep_std.copy_(std.clamp_min(1e-6))
+
+    def forward(self, t: torch.Tensor, representation: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            t: noise levels [N].
+            representation: raw representations [N, rep_dim].
+            keep: [N] bool, False where the condition is dropped.
+
+        Returns:
+            Embedding e of shape [N, emb_dim].
+        """
+        e_time = self.time_mlp(timestep_embedding(t, self.time_dim))
+        r = (representation.float() - self.rep_mean) / self.rep_std
+        e_rep = torch.where(keep[:, None], self.rep_mlp(r), self.null_embedding)
+        return e_time + e_rep
+
+
+def representation_condition(
+    representation: torch.Tensor, drop: bool, generator: torch.Generator | None = None
+) -> dict[str, torch.Tensor]:
+    """Condition dict for a RepresentationEmbedding UNet.
+
+    Args:
+        representation: raw representations [N, rep_dim].
+        drop: replace each condition by the null embedding with probability REPR_DROP_PROB (training).
+
+    Returns:
+        {"representation": [N, rep_dim], "keep": [N] bool}.
+    """
+    n, device = len(representation), representation.device
+    if drop:
+        keep = (torch.rand(n, generator=generator) >= REPR_DROP_PROB).to(device)
+    else:
+        keep = torch.ones(n, dtype=torch.bool, device=device)
+    return {"representation": representation, "keep": keep}
+
+
+def null_representation_condition(
+    n: int, device: torch.device | str, rep_dim: int = REPR_DIM
+) -> dict[str, torch.Tensor]:
+    """Unconditional input for classifier-free guidance: every condition dropped."""
+    return {
+        "representation": torch.zeros(n, rep_dim, device=device),
+        "keep": torch.zeros(n, dtype=torch.bool, device=device),
+    }

@@ -1,4 +1,4 @@
-"""Stage 1: train the conditional frame model on pre-encoded TLT12 codes.
+"""Stage 1 / R4: train the frame model, conditioned on class + factors or on an RPL representation.
 
 One GPU:   torchrun --standalone --nproc_per_node=1 scripts/train_frame.py --config configs/frame.yaml
 Two GPUs:  torchrun --standalone --nproc_per_node=2 scripts/train_frame.py --config configs/frame.yaml
@@ -16,7 +16,13 @@ import yaml
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torchvision.utils import save_image
 
-from tlt12ldm.conditioning import build_condition, null_condition
+from tlt12ldm.conditioning import (
+    RepresentationEmbedding,
+    build_condition,
+    null_condition,
+    null_representation_condition,
+    representation_condition,
+)
 from tlt12ldm.data import CodeBank
 from tlt12ldm.diffusion import ddim_sample, diffusion_loss
 from tlt12ldm.distributed import DistInfo, all_reduce_mean, barrier, cleanup_distributed, setup_distributed
@@ -27,6 +33,7 @@ from tlt12ldm.unet import UNet, count_parameters
 
 NUM_PREVIEW = 8
 KEEP_EVERY = 20_000      # keep a permanent checkpoint at these steps (guide reports FID every 20k)
+RPL_PREVIEW_FRAME = 16   # c at frame 0 has seen one frame only; preview a later one
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,31 +43,24 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-# def save_checkpoint(path: Path, step: int, model, ema, optimizer, scaler, config) -> None:
-#     """Write the full training state atomically (temp file, then rename)."""
-#     state = {
-#         "step": step,
-#         "model": model.state_dict(),
-#         "ema": ema.state_dict(),
-#         "optimizer": optimizer.state_dict(),
-#         "scaler": scaler.state_dict(),
-#         "config": asdict(config),
-#     }
-#     tmp = path.with_suffix(".tmp")
-#     torch.save(state, tmp)
-#     tmp.replace(path)
+def build_model(config: FrameTrainConfig, bank: CodeBank) -> UNet:
+    """Class + factor UNet, or representation UNet with train statistics of the representation."""
+    if config.rpl_codes is None:
+        return UNet()
+    embedding = RepresentationEmbedding(rep_dim=bank.representation.shape[-1])
+    embedding.set_statistics(*bank.representation_statistics())
+    return UNet(cond_embedding=embedding)
 
 
-# def load_checkpoint(path: Path, model, ema, optimizer, scaler, device) -> int:
-#     """Restore the training state; returns the step to continue from."""
-#     state = torch.load(path, map_location=device)
-#     model.load_state_dict(state["model"])
-#     optimizer.load_state_dict(state["optimizer"])
-#     scaler.load_state_dict(state["scaler"])
-#     if ema is not None:
-#         ema.load_state_dict(state["ema"])
-#     return state["step"]
-
+def training_batch(
+    config: FrameTrainConfig, bank: CodeBank, batch_size: int, generator: torch.Generator
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Normalised codes and the (dropped-out) condition of a random batch of frames."""
+    if config.rpl_codes is None:
+        x, class_id, factors = bank.sample_frames(batch_size, generator)
+        return x, build_condition(class_id, factors, drop=True, generator=generator)
+    x, representation = bank.sample_frames_with_representation(batch_size, generator)
+    return x, representation_condition(representation, drop=True, generator=generator)
 
 class Previewer:
     """Generates the same fixed preview (real frames vs. samples) at every call. Rank 0 only."""
@@ -69,18 +69,29 @@ class Previewer:
         self.device = device
         self.mean, self.std = mean, std
         self.vae = load_vae(device)
-        val = torch.load(config.val_codes)
-        self.cond = build_condition(
-            val["class_id"][:NUM_PREVIEW].to(device),
-            val["factors"][:NUM_PREVIEW, 0].to(device),
-            drop=False,
-        )
-        self.real = decode_codes(self.vae, val["codes"][:NUM_PREVIEW, 0].float())
+        val = torch.load(config.val_codes, mmap=True)
+        if config.rpl_codes is None:
+            frame = 0
+            self.cond = build_condition(
+                val["class_id"][:NUM_PREVIEW].to(device),
+                val["factors"][:NUM_PREVIEW, frame].to(device),
+                drop=False,
+            )
+            self.uncond = null_condition(NUM_PREVIEW, device)
+        else:
+            frame = RPL_PREVIEW_FRAME
+            rpl = torch.load(config.val_rpl, mmap=True)
+            if rpl["seq_key"] != val["seq_key"]:
+                raise ValueError(f"{config.val_rpl} is not aligned with {config.val_codes}")
+            representation = rpl[config.representation][:NUM_PREVIEW, frame].float().to(device)
+            self.cond = representation_condition(representation, drop=False)
+            self.uncond = null_representation_condition(NUM_PREVIEW, device, representation.shape[-1])
+        self.real = decode_codes(self.vae, val["codes"][:NUM_PREVIEW, frame].float())
 
     @torch.no_grad()
     def save(self, model, path: Path) -> None:
         codes = ddim_sample(
-            model, self.cond, null_condition(NUM_PREVIEW, self.device),
+            model, self.cond, self.uncond,
             shape=(NUM_PREVIEW, 4, 16, 16), num_steps=50, guidance=2.0,
             generator=torch.Generator().manual_seed(0), device=self.device,
         )
@@ -103,9 +114,14 @@ def main() -> None:
         with open(out_dir / "config.yaml", "w") as f:
             yaml.safe_dump(asdict(config), f)
 
+    # Data first: the representation model needs its train statistics before EMA copies it.
+    rpl_path = Path(config.rpl_codes) if config.rpl_codes is not None else None
+    bank = CodeBank(Path(config.codes), Path(config.stats), world.device,
+                    rpl_path=rpl_path, representation=config.representation)
+
     # Model, EMA (rank 0 only), optimizer, scaler.
     torch.manual_seed(config.seed)
-    model = UNet().to(world.device)
+    model = build_model(config, bank).to(world.device)
     ema = EMA(model) if world.is_main else None
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=0.0)
     scaler = torch.amp.GradScaler("cuda")
@@ -120,8 +136,7 @@ def main() -> None:
 
     train_model = DDP(model, device_ids=[world.local_rank]) if world.world_size > 1 else model
 
-    # Data and randomness: different stream per rank, and a fresh one after resuming.
-    bank = CodeBank(Path(config.codes), Path(config.stats), world.device)
+    # Randomness: different stream per rank, and a fresh one after resuming.
     seed = config.seed + 1000 * world.rank + start_step
     torch.manual_seed(seed)                                   # t and noise inside diffusion_loss
     generator = torch.Generator().manual_seed(seed)           # batch indices and condition dropout
@@ -137,8 +152,7 @@ def main() -> None:
         for group in optimizer.param_groups:
             group["lr"] = lr
 
-        x, class_id, factors = bank.sample_frames(per_gpu_batch, generator)
-        cond = build_condition(class_id, factors, drop=True, generator=generator)
+        x, cond = training_batch(config, bank, per_gpu_batch, generator)
         with torch.autocast("cuda", dtype=torch.float16):
             loss = diffusion_loss(train_model, x, cond)
 
