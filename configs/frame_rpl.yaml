@@ -5,4 +5,11 @@ warmup_steps: 1000
 steps: 80000
 grad_clip: 1.0
 seed: 0
-out_dir: outputs/frame
+
+codes: data/codes_rpl/train.pt
+stats: data/codes_rpl/code_stats.pt
+val_codes: data/codes_rpl/val.pt
+out_dir: outputs/frame_rpl
+rpl_codes: data/codes_rpl/train_rpl.pt
+val_rpl: data/codes_rpl/val_rpl.pt
+representation: c

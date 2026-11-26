@@ -6,6 +6,8 @@ from tlt12ldm.conditioning import factor_feature_columns, factor_features
 from tlt12ldm.sequences import generate_sequences, trajectory_from_velocity
 from tlt12ldm.temporal_metrics import object_consistency, object_switch_rate
 from tlt12ldm.unet import UNet
+from tlt12ldm.diffusion import ddim_sample
+from tlt12ldm.sequences import _split_cond, generate_frame_by_frame, sequence_noise
 
 
 def test_trajectory_wraps_circular_and_reflects_bounded():
@@ -52,3 +54,31 @@ def test_sliding_window_keeps_earlier_frames():
                                num_steps=2, generator=torch.Generator().manual_seed(0))
     assert full.shape == (2, 8, 4, 16, 16)
     assert torch.allclose(full[:, :4], first, atol=1e-6)    # later windows never overwrite context frames
+
+
+def test_sequence_noise_shared_repeats_one_draw_per_sequence():
+    g = torch.Generator().manual_seed(0)
+    shared = sequence_noise(3, 5, shared=True, generator=g)
+    indep = sequence_noise(3, 5, shared=False, generator=g)
+    assert shared.shape == indep.shape == (3, 5, 4, 16, 16)
+    assert torch.equal(shared[:, 0], shared[:, 4])
+    assert not torch.equal(shared[0, 0], shared[1, 0])
+    assert not torch.equal(indep[:, 0], indep[:, 1])
+
+
+def test_split_cond_keeps_keys_aligned():
+    cond = {"a": torch.arange(5), "b": torch.arange(5) * 10}
+    chunks = _split_cond(cond, 2)
+    assert [len(c["a"]) for c in chunks] == [2, 2, 1]
+    assert all(torch.equal(c["b"], c["a"] * 10) for c in chunks)
+
+
+def test_ddim_sample_uses_given_noise():
+    model = lambda z, t, cond: torch.zeros_like(z)          # noqa: E731  constant v
+    cond = {"x": torch.zeros(2, 1)}
+    noise = torch.randn(2, 4, 16, 16)
+    a = ddim_sample(model, cond, cond, shape=(2, 4, 16, 16), num_steps=3,
+                    generator=torch.Generator().manual_seed(0), noise=noise)
+    b = ddim_sample(model, cond, cond, shape=(2, 4, 16, 16), num_steps=3,
+                    generator=torch.Generator().manual_seed(1), noise=noise)
+    assert torch.equal(a, b)                                 # generator ignored when noise is given

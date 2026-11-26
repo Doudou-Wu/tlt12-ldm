@@ -6,6 +6,9 @@ from pathlib import Path
 import torch
 import yaml
 
+from tlt12ldm.conditioning import RepresentationEmbedding
+from tlt12ldm.unet import UNet
+
 
 class YamlConfig:
     """Mixin for dataclass configs: load from YAML and reject unknown keys."""
@@ -99,3 +102,23 @@ def load_checkpoint(path: Path, model, ema, optimizer, scaler, device) -> int:
     if ema is not None:
         ema.load_state_dict(state["ema"])
     return state["step"]
+
+
+def load_ema_frame_model(path: Path, device: torch.device | str) -> tuple[UNet, dict]:
+    """Frame UNet with the EMA weights of a checkpoint, built for the condition it was trained with.
+
+    Checkpoints without `rpl_codes` in their config (all class + factor models) get the default
+    UNet; representation checkpoints get a RepresentationEmbedding, whose statistics come with
+    the weights.
+
+    Returns:
+        (model in eval mode, training config as a dict).
+    """
+    state = torch.load(path, map_location=device)
+    config = state["config"]
+    if config.get("rpl_codes") is None:
+        model = UNet()
+    else:
+        model = UNet(cond_embedding=RepresentationEmbedding())
+    model.load_state_dict(state["ema"]["model"])
+    return model.to(device).eval(), config

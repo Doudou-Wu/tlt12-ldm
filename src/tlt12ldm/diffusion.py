@@ -112,6 +112,7 @@ def ddim_sample(
     num_frames: int = 1,
     context_codes: torch.Tensor | None = None,
     context_mask: torch.Tensor | None = None,
+    noise: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Deterministic DDIM from pure noise at t = 1 down to t = 0.
 
@@ -122,11 +123,19 @@ def ddim_sample(
     Context frames (context_mask [B*T] True) enter every step with z = context_codes
     and t = 0, and are replaced by context_codes in the output.
 
+    `noise` (shape `shape`) replaces the initial noise drawn from `generator`; the rest of the
+    sampler is deterministic, so equal noise and conditions give equal samples.
+
     Returns:
         Generated normalised codes of the given shape.
     """
     batch = shape[0]
-    z = torch.randn(shape, generator=generator).to(device)
+    if noise is None:
+        z = torch.randn(shape, generator=generator).to(device)
+    elif noise.shape != torch.Size(shape):
+        raise ValueError(f"noise shape {tuple(noise.shape)} does not match {shape}")
+    else:
+        z = noise.to(device)
     times = torch.linspace(1.0, 0.0, num_steps + 1, device=device)
 
     model_kwargs = {}

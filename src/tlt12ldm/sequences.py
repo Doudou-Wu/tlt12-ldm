@@ -80,3 +80,47 @@ def generate_sequences(
         )
         out[:, frames] = codes.view(b, window, 4, 16, 16)
     return out
+
+
+def sequence_noise(
+    num_sequences: int, num_frames: int, shared: bool, generator: torch.Generator,
+    frame_shape: tuple[int, ...] = (4, 16, 16),
+) -> torch.Tensor:
+    """Initial DDIM noise [B, T, *frame_shape]: one draw per frame, or one per sequence repeated T times."""
+    if shared:
+        noise = torch.randn(num_sequences, 1, *frame_shape, generator=generator)
+        return noise.expand(-1, num_frames, *frame_shape).contiguous()
+    return torch.randn(num_sequences, num_frames, *frame_shape, generator=generator)
+
+
+def _split_cond(cond: dict[str, torch.Tensor], size: int) -> list[dict[str, torch.Tensor]]:
+    """Split every tensor of a condition dict into chunks of `size` along dim 0."""
+    keys = list(cond)
+    return [dict(zip(keys, chunk)) for chunk in zip(*(cond[k].split(size) for k in keys))]
+
+
+@torch.no_grad()
+def generate_frame_by_frame(
+    model, cond: dict[str, torch.Tensor], null_cond: dict[str, torch.Tensor], noise: torch.Tensor,
+    num_steps: int = 50, guidance: float = 2.0, chunk_size: int = 512,
+) -> torch.Tensor:
+    """Sample every frame of every sequence independently with a frame model.
+
+    Args:
+        cond, null_cond: per-frame conditions [B*T, ...], frames of a sequence contiguous.
+        noise: initial noise [B, T, 4, H, W]; it alone ties frames of a sequence together.
+        chunk_size: frames sampled at once.
+
+    Returns:
+        Generated normalised codes [B, T, 4, H, W].
+    """
+    b, t = noise.shape[:2]
+    flat_noise = noise.flatten(0, 1)
+    device = next(model.parameters()).device
+    codes = [
+        ddim_sample(model, c, u, shape=tuple(z.shape), num_steps=num_steps,
+                    guidance=guidance, device=device, noise=z)
+        for c, u, z in zip(_split_cond(cond, chunk_size), _split_cond(null_cond, chunk_size),
+                           flat_noise.split(chunk_size))
+    ]
+    return torch.cat(codes).view(b, t, *noise.shape[2:])
