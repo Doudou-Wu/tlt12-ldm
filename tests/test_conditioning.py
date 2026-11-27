@@ -15,6 +15,8 @@ from tlt12ldm.conditioning import (
     representation_condition,
     null_representation_condition,
     REPR_DROP_PROB,
+    add_object_condition,
+    NULL_OBJECT,
 )
 from torch import nn
 
@@ -112,3 +114,24 @@ def test_representation_condition_dropout_rate():
     cond = representation_condition(torch.randn(20_000, 8), drop=True, generator=torch.Generator().manual_seed(0))
     assert abs((~cond["keep"]).float().mean().item() - REPR_DROP_PROB) < 0.01
     assert representation_condition(torch.randn(5, 8), drop=False)["keep"].all()
+
+
+def test_object_embedding_changes_output_and_is_optional():
+    t, cls, feat = torch.rand(2), torch.zeros(2, dtype=torch.long), torch.zeros(2, COND_INPUT_DIM)
+    emb = ConditionEmbedding(emb_dim=16, time_dim=8, num_objects=5)
+    a = emb(t, cls, feat, torch.tensor([0, 0]))
+    b = emb(t, cls, feat, torch.tensor([1, 1]))
+    assert not torch.allclose(a, b)
+    with pytest.raises(ValueError):
+        emb(t, cls, feat)
+    plain = ConditionEmbedding(emb_dim=16, time_dim=8)
+    assert not any("object" in k for k in plain.state_dict())      # old checkpoints still load
+
+
+def test_object_dropped_whenever_class_is_dropped():
+    n = 1000
+    cond = {"class_id": torch.full((n,), NULL_CLASS), "features": torch.zeros(n, COND_INPUT_DIM)}
+    out = add_object_condition(cond, torch.zeros(n, dtype=torch.long), drop=True,
+                               generator=torch.Generator().manual_seed(0))
+    assert (out["object_id"] == NULL_OBJECT).all()
+    assert "object_id" not in cond                                  # input dict not modified

@@ -22,6 +22,10 @@ from tlt12ldm.conditioning import (
     null_condition,
     null_representation_condition,
     representation_condition,
+    ConditionEmbedding,
+    NUM_OBJECTS,
+    add_object_condition,
+    null_object_condition,
 )
 from tlt12ldm.data import CodeBank
 from tlt12ldm.diffusion import ddim_sample, diffusion_loss
@@ -44,18 +48,24 @@ def parse_args() -> argparse.Namespace:
 
 
 def build_model(config: FrameTrainConfig, bank: CodeBank) -> UNet:
-    """Class + factor UNet, or representation UNet with train statistics of the representation."""
-    if config.rpl_codes is None:
-        return UNet()
-    embedding = RepresentationEmbedding(rep_dim=bank.representation.shape[-1])
-    embedding.set_statistics(*bank.representation_statistics())
-    return UNet(cond_embedding=embedding)
+    """Class + factor (+ object) UNet, or representation UNet with its train statistics."""
+    if config.rpl_codes is not None:
+        embedding = RepresentationEmbedding(rep_dim=bank.representation.shape[-1])
+        embedding.set_statistics(*bank.representation_statistics())
+        return UNet(cond_embedding=embedding)
+    if config.object_condition:
+        return UNet(cond_embedding=ConditionEmbedding(num_objects=NUM_OBJECTS))
+    return UNet()
 
 
 def training_batch(
     config: FrameTrainConfig, bank: CodeBank, batch_size: int, generator: torch.Generator
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Normalised codes and the (dropped-out) condition of a random batch of frames."""
+    if config.object_condition:
+        x, class_id, object_id, factors = bank.sample_labelled_frames(batch_size, generator)
+        cond = build_condition(class_id, factors, drop=True, generator=generator)
+        return x, add_object_condition(cond, object_id, drop=True, generator=generator)
     if config.rpl_codes is None:
         x, class_id, factors = bank.sample_frames(batch_size, generator)
         return x, build_condition(class_id, factors, drop=True, generator=generator)
@@ -78,6 +88,9 @@ class Previewer:
                 drop=False,
             )
             self.uncond = null_condition(NUM_PREVIEW, device)
+            if config.object_condition:
+                self.cond = add_object_condition(self.cond, val["object_id"][:NUM_PREVIEW].to(device), drop=False)
+                self.uncond = null_object_condition(NUM_PREVIEW, device)
         else:
             frame = RPL_PREVIEW_FRAME
             rpl = torch.load(config.val_rpl, mmap=True)

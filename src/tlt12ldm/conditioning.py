@@ -17,7 +17,10 @@ BOUNDED = ~CIRCULAR
 
 NUM_FACTORS = 10
 NUM_CLASSES = 12
-NULL_CLASS = 12                                                  # index of the "no class" embedding
+NULL_CLASS = 12 
+NUM_OBJECTS = 240            # objects over all splits (ood-test has its own 120)
+NULL_OBJECT = NUM_OBJECTS    # extra embedding row for "no object"
+OBJECT_DROP_PROB = 0.15                                                 # index of the "no class" embedding
 FEATURE_DIM = int(BOUNDED.sum()) + 2 * int(CIRCULAR.sum())      # 6 + 2 * 4 = 14
 COND_INPUT_DIM = FEATURE_DIM + NUM_FACTORS                       # 14 + 10 = 24
 
@@ -143,14 +146,16 @@ def timestep_embedding(t: torch.Tensor, dim: int = 192, max_period: float = 10_0
 
 
 class ConditionEmbedding(nn.Module):
-    """Sum of time, class and factor embeddings, fed to every residual block.
+    """Sum of time, class, factor and (optionally) object embeddings, fed to every residual block.
 
     Args:
         emb_dim: output dimension (768 = 4 * 192 in the guide).
         time_dim: dimension of the sinusoidal time embedding.
+        num_objects: if given, also embed object ids (plus one null object); None keeps the
+            guide's class + factor conditioning and its checkpoints loadable.
     """
 
-    def __init__(self, emb_dim: int = 768, time_dim: int = 192):
+    def __init__(self, emb_dim: int = 768, time_dim: int = 192, num_objects: int | None = None):
         super().__init__()
         self.time_dim = time_dim
         self.time_mlp = nn.Sequential(
@@ -160,21 +165,32 @@ class ConditionEmbedding(nn.Module):
         self.factor_mlp = nn.Sequential(
             nn.Linear(COND_INPUT_DIM, emb_dim), nn.SiLU(), nn.Linear(emb_dim, emb_dim)
         )
+        self.object_embedding = (
+            nn.Embedding(num_objects + 1, emb_dim) if num_objects is not None else None
+        )
 
-    def forward(self, t: torch.Tensor, class_id: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, t: torch.Tensor, class_id: torch.Tensor, features: torch.Tensor,
+        object_id: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         Args:
             t: noise levels [N].
             class_id: class indices [N] (NULL_CLASS for unconditional).
             features: 24-d factor features [N, 24].
+            object_id: object indices [N] (NULL_OBJECT for unconditional); required iff the
+                module was built with num_objects.
 
         Returns:
             Embedding e of shape [N, emb_dim].
         """
-        e_time = self.time_mlp(timestep_embedding(t, self.time_dim))
-        e_class = self.class_embedding(class_id.long())
-        e_factor = self.factor_mlp(features)
-        return e_time + e_class + e_factor
+        e = (self.time_mlp(timestep_embedding(t, self.time_dim))
+             + self.class_embedding(class_id.long()) + self.factor_mlp(features))
+        if self.object_embedding is not None:
+            if object_id is None:
+                raise ValueError("this embedding was built with objects: pass object_id")
+            e = e + self.object_embedding(object_id.long())
+        return e
 
 def build_condition(
     class_id: torch.Tensor,
@@ -316,3 +332,25 @@ def null_representation_condition(
         "representation": torch.zeros(n, rep_dim, device=device),
         "keep": torch.zeros(n, dtype=torch.bool, device=device),
     }
+
+
+def add_object_condition(
+    cond: dict[str, torch.Tensor], object_id: torch.Tensor, drop: bool,
+    generator: torch.Generator | None = None,
+) -> dict[str, torch.Tensor]:
+    """Class + factor condition plus object ids.
+
+    With drop, each object is replaced by NULL_OBJECT with probability OBJECT_DROP_PROB, and
+    always when its class is dropped (the object id would reveal the class).
+    """
+    if drop:
+        dropped = (torch.rand(len(object_id), generator=generator) < OBJECT_DROP_PROB).to(object_id.device)
+        dropped |= cond["class_id"] == NULL_CLASS
+        object_id = torch.where(dropped, torch.full_like(object_id, NULL_OBJECT), object_id)
+    return {**cond, "object_id": object_id}
+
+
+def null_object_condition(n: int, device: torch.device | str) -> dict[str, torch.Tensor]:
+    """Unconditional input for a model with object conditioning."""
+    return {**null_condition(n, device),
+            "object_id": torch.full((n,), NULL_OBJECT, dtype=torch.long, device=device)}

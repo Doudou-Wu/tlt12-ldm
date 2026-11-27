@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 
 from tlt12ldm.conditioning import FEATURE_DIM, NUM_CLASSES, factor_features
+from tlt12ldm.conditioning import NUM_OBJECTS
 
 NUM_OBJECTS = 240
 

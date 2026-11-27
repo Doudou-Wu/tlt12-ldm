@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 import yaml
 
-from tlt12ldm.conditioning import RepresentationEmbedding
+from tlt12ldm.conditioning import RepresentationEmbedding, ConditionEmbedding, NUM_OBJECTS
 from tlt12ldm.unet import UNet
 
 
@@ -44,6 +44,7 @@ class FrameTrainConfig(YamlConfig):
     rpl_codes: str | None = None         # e.g. data/codes_rpl/train_rpl.pt, aligned with `codes`
     val_rpl: str | None = None           # e.g. data/codes_rpl/val_rpl.pt, for previews
     representation: str = "c"            # "z", "c" or "pred"
+    object_condition: bool = False       # class + factor + object id conditioning
 
 
 @dataclass
@@ -116,9 +117,11 @@ def load_ema_frame_model(path: Path, device: torch.device | str) -> tuple[UNet, 
     """
     state = torch.load(path, map_location=device)
     config = state["config"]
-    if config.get("rpl_codes") is None:
-        model = UNet()
-    else:
+    if config.get("rpl_codes") is not None:
         model = UNet(cond_embedding=RepresentationEmbedding())
+    elif config.get("object_condition", False):
+        model = UNet(cond_embedding=ConditionEmbedding(num_objects=NUM_OBJECTS))
+    else:
+        model = UNet()
     model.load_state_dict(state["ema"]["model"])
     return model.to(device).eval(), config

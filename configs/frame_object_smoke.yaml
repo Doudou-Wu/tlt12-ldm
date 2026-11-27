@@ -1,0 +1,11 @@
+# Short run to check the whole pipeline end to end.
+steps: 400
+log_every: 20
+sample_every: 100
+ckpt_every: 100
+
+codes: data/codes_rpl/train.pt
+stats: data/codes_rpl/code_stats.pt
+val_codes: data/codes_rpl/val.pt
+out_dir: outputs/frame_object_smoke 
+object_condition: true
